@@ -21,7 +21,7 @@
 | Команда | Запрос после общего заголовка | Результат |
 | --- | --- | --- |
 | `0x72 DETECT_START` | channel, antenna ID, algorithm ID, start/stop kHz, dwell ms, FFT, sensitivity, Pfa, training/guard bins | status, `job_id`, эффективный antenna ID |
-| `0x73 DETECT_GET_RESULT` | `job_id`, candidate offset | state, progress 0–1000, antenna/algorithm IDs, total, offset, page count, затем элементы `{center_hz:u64, bandwidth_hz:u32, power_cdbfs:i16, snr_cdb:i16}` |
+| `0x73 DETECT_GET_RESULT` | `job_id:u32, candidate_offset:u32` | 25-byte header: `request_id:u32, opcode:u8, status:u8, job_id:u32, state:u8, progress:u16, antenna_id:u8, algorithm_id:u8, total_candidates:u32, candidate_offset:u32, candidate_count:u16`, затем 0–64 элементов `{center_khz:u64, bandwidth_khz:u32, power_cdbfs:i16, snr_cdb:i16}` по 16 bytes |
 
 Одновременно разрешён один job. Algorithm ID `1` — Welch PSD + CA-CFAR. Его параметры: FFT size (64–4096, степень двойки), минимальный SNR (centi-dB), Pfa (ppm), training bins/side (1–64), guard bins/side (0–32). CA-CFAR использует заданные training/guard bins; стандартное значение Pfa `1000 ppm` (`0.001`). Welch overlap и усреднение меняют фактическую статистику, поэтому Pfa не является обещанием калиброванной вероятности ложной тревоги. PSD усредняется в линейной мощности; соседние активные bins образуют кандидата. Candidate power — интеграл PSD по полосе в dBFS, не dBm; SNR — отношение интегральной мощности кандидата к локально оценённому шуму.
 
@@ -51,7 +51,11 @@
 
 Для `fixed` запрос принимается, но эффективным становится указанный fixed antenna ID; ответ `START` и страницы результата возвращают именно его. Это покрывает два коммутатора, один общий фиксированный вход или смешанную конфигурацию. Реальная аппаратная коммутация остаётся отложенной.
 
-Запрос `DETECT_START` — 30 байт: `[request_id:u32, opcode:u8, channel:u8, antenna_id:u8, algorithm_id:u8, start_khz:u32, stop_khz:u32, dwell_ms:u32, fft_size:u16, sensitivity_cdb:i16, pfa_ppm:u32, training_bins:u8, guard_bins:u8]`. Ответ — 11 байт, включая `job_id:u32` и эффективный antenna ID. Запрос `DETECT_GET_RESULT` — 13 байт: общий заголовок, `job_id:u32`, `candidate_offset:u32`. Ответный заголовок — 25 байт, за ним 0–64 элемента по 16 байт. Элемент: `center_hz:u64`, `bandwidth_hz:u32`, `power_cdbfs:i16`, `snr_cdb:i16`. Все multi-byte поля little-endian.
+Запрос `DETECT_START` — 30 байт: `[request_id:u32, opcode:u8, channel:u8, antenna_id:u8, algorithm_id:u8, start_khz:u32, stop_khz:u32, dwell_ms:u32, fft_size:u16, sensitivity_cdb:i16, pfa_ppm:u32, training_bins:u8, guard_bins:u8]`. Ответ — 11 байт: `[request_id:u32, opcode:u8, status:u8, job_id:u32, effective_antenna_id:u8]`.
+
+Запрос `DETECT_GET_RESULT` — 13 байт: `[request_id:u32, opcode:u8, job_id:u32, candidate_offset:u32]`. Ответный заголовок — ровно 25 байт: `[request_id:u32, opcode:u8, status:u8, job_id:u32, state:u8, progress:u16, antenna_id:u8, algorithm_id:u8, total_candidates:u32, candidate_offset:u32, candidate_count:u16]`; за ним 0–64 элемента по 16 байт.
+
+Каждый элемент содержит `center_khz:u64, bandwidth_khz:u32, power_cdbfs:i16, snr_cdb:i16`. Центр и ширина кандидата передаются в kHz и округляются из внутренних Hz значений. `power_cdbfs` остаётся в сотых долях dBFS; `snr_cdb` — в сотых долях dB. Все multi-byte поля little-endian.
 
 ## Процедура сервера
 
@@ -59,7 +63,7 @@
 2. При необходимости заранее настроить gain/прочие RF-параметры. Для detector-команды отдельные `SET_FREQUENCY`, `SET_SAMPLE_RATE` и `SET_BANDWIDTH` не нужны: `DETECT_START` задаёт диапазон, а узел сам выбирает sample rate/BW и внутренние окна. Явно заданные маршрут антенн берётся из `antennaRouting`; без него оба канала считаются `switched`.
 3. Отправить `DETECT_START (0x72)` с `channel`, `antenna_id`, `algorithm_id=1`, `start_khz`, `stop_khz`, `dwell_ms`, `fft_size`, `sensitivity_cdb`, `pfa_ppm`, `training_bins_per_side`, `guard_bins_per_side`. Единицы частот запроса — kHz; dwell — ms; чувствительность/Pfa — centi-dB/ppm. Сохранить возвращённые `job_id` и effective antenna ID.
 4. Периодически отправлять `DETECT_GET_RESULT (0x73)` для этого `job_id`, задавая `candidate_offset=0`. Разбирать state и progress. Пока state `RUNNING`, продолжать polling с разумной паузой; не запускать второй job, пока первый не завершился.
-5. Когда state `COMPLETE`, поле `total_candidates` задаёт размер полного массива. Ответ содержит не более 64 элементов. Для следующей страницы увеличивать offset на полученное `candidate_count`: `0, 64, 128, ...`, пока offset не достигнет total. Если кандидатов ноль, массив пуст. Каждый элемент сообщает центр в Hz, ширину в Hz, интегральную мощность dBFS и SNR dB.
+5. Когда state `COMPLETE`, поле `total_candidates` задаёт размер полного массива. Ответ содержит не более 64 элементов. Для следующей страницы увеличивать offset на полученное `candidate_count`: `0, 64, 128, ...`, пока offset не достигнет total. Если кандидатов ноль, массив пуст. Каждый элемент сообщает центр в kHz, ширину в kHz, интегральную мощность в сотых dBFS и SNR в сотых dB.
 6. Если status ненулевой или state `FAILED`, считать результат ошибочным/неполным; в частности `RESULT_LIMIT` означает превышение внутренней ёмкости кандидатов. После успешного получения всех страниц можно отправить `EXIT (0xDE)` либо оставить сессию открытой для других команд.
 
 Упрощённая логика клиента:
@@ -106,7 +110,7 @@ while offset < result.total_candidates:
 | `bands[]` | Границы, пик и уровень каждой непрерывной полосы |
 | `classification.signal_class`, `confidence`, `classifier_name` | Класс, уверенность и имя правила/plugin |
 
-Класс и PSD-признаки сейчас **не передаются по UDP**. Они видны в debug-журнале. Ответ `0x6D`/`0x02`/`0x03` содержит только `power_cdbfs` — среднюю мощность окна, не PSD floor и не classification.
+Класс и PSD-признаки сейчас **не передаются по UDP**. Они видны в debug-журнале. Ответ `0x6D` содержит `power_cdbfs` нормированной средней мощности окна в dBFS. Ответы `0x02/0x03` содержат `power_cdb` — ту же среднюю IQ ADC power с вычтенным суммарным RX gain. Это gain-corrected relative cdb, не dBFS и не calibrated dBm; PSD floor и classification не передаются.
 
 ## Запуск
 
@@ -139,4 +143,4 @@ Linux:
 grep 'DSP class=' scanner_*.txt
 ```
 
-Результат диапазонного detector scan запрашивается через `0x72/0x73`; каждый candidate содержит центр, ширину, интегральную мощность dBFS и SNR. Legacy one-window feature result доступен внутри C через `scanner_analysis_worker_analyze(...)` и `ScannerAnalysisResult`; его порог 8 dB и minimum band width 2 bins не являются параметрами CA-CFAR scan.
+Результат диапазонного detector scan запрашивается через `0x72/0x73`; каждый candidate содержит центр в kHz, ширину в kHz, интегральную мощность в сотых dBFS и SNR в сотых dB. Legacy one-window feature result доступен внутри C через `scanner_analysis_worker_analyze(...)` и `ScannerAnalysisResult`; его порог 8 dB и minimum band width 2 bins не являются параметрами CA-CFAR scan.

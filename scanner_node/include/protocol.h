@@ -10,14 +10,14 @@
 #define SCANNER_HANDSHAKE_SIZE 626u
 #define SCANNER_SESSION_REPLY_SIZE 52u
 #define SCANNER_VER_REQUEST_SIZE 5u
-#define SCANNER_VER_RESPONSE_SIZE 14u
+#define SCANNER_VER_RESPONSE_SIZE 15u
 #define SCANNER_RADIO_REQUEST_HEADER_SIZE 5u
 #define SCANNER_UNSUPPORTED_RESPONSE_SIZE 6u
 
 /* Wire fields below are packed in listed order, without C struct padding.
  * Every request starts with request_id:u32, opcode:u8 (5 bytes).
  * Extended radio responses start with request_id:u32, opcode:u8, status:u8 (6 bytes).
- * Standard 0x02/0x03 responses have NO status; VER echoes request_id plus version.
+ * Standard 0x02/0x03 responses have NO status; VER echoes request_id, opcode and version.
  * Req/Resp below list fields AFTER those headers. VER has its own response format.
  * All multi-byte integers are little-endian; uN/iN mean unsigned/signed N-bit integers.
  * request_id and opcode are echoed in responses. status uses SCANNER_RADIO_STATUS_*.
@@ -30,8 +30,8 @@
  */
 
 /* Query node version during session setup; VER is not wrapped in status.
- * Req: request_id:u32, opcode:0x01 (5 bytes). Resp: request_id:u32 + 10 ASCII version bytes (14 bytes total).
- * Short versions are zero-padded; --software-version must be 1..10 ASCII bytes.
+ * Req: request_id:u32, opcode:0x01 (5 bytes). Resp: request_id:u32 + opcode:u8(0x01) + 10 ASCII version bytes (15 bytes
+ * total). Short versions are zero-padded; --software-version must be 1..10 ASCII bytes.
  */
 #define SCANNER_VER_COMMAND 0x01u
 
@@ -79,7 +79,7 @@
  */
 #define SCANNER_GET_FREQUENCY_COMMAND 0x6au
 
-/* Set low-noise amplifier gain independently, in integer dB.
+/* Set low-noise amplifier gain independently, in integer dB (not dB/100).
  * Req: channel:u8, gain_db:u8. Resp: channel:u8, applied_db:u8.
  * Accepted values/steps depend on the backend; missing stage yields UNSUPPORTED.
  * HackRF/Stub gain_db: {0, 8, 16, 24, 32, 40} dB; applied_db has the same limits.
@@ -88,7 +88,7 @@
  */
 #define SCANNER_SET_LNA_GAIN_COMMAND 0x66u
 
-/* Set variable-gain amplifier gain independently, in integer dB.
+/* Set variable-gain amplifier gain independently, in integer dB (not dB/100).
  * Req: channel:u8, gain_db:u8. Resp: channel:u8, applied_db:u8.
  * Accepted values/steps depend on the backend; missing stage yields UNSUPPORTED.
  * HackRF/Stub gain_db: 0..62 dB, step 2 dB; applied_db has the same limits.
@@ -97,9 +97,9 @@
  */
 #define SCANNER_SET_VGA_GAIN_COMMAND 0x67u
 
-/* Configure RX filter bandwidth in Hz; advertised discrete options must be respected.
- * Req: channel:u8, bandwidth_hz:u32. Resp: channel:u8, applied_hz:u32.
- * bandwidth_hz: bandwidth_min_hz..bandwidth_max_hz from GET_RADIO_FRONTENDS.
+/* Configure RX filter bandwidth in kHz; advertised discrete options remain in Hz.
+ * Req: channel:u8, bandwidth_khz:u32. Resp: channel:u8, applied_khz:u32.
+ * bandwidth_khz: convert the frontend Hz range to kHz; exact discrete options are converted to kHz.
  * If bandwidth_option_count > 0, only exact bandwidth_options[] entries are valid.
  * HackRF options (Hz): 1750000, 2500000, 3500000, 5000000, 5500000, 6000000,
  * 7000000, 8000000, 9000000, 10000000, 12000000, 14000000, 15000000,
@@ -125,7 +125,7 @@
 /* External board gain/attenuator path. Req: channel:u8, value:u8 (7 bytes).
  * Resp: channel:u8, power_cdb:i16 (9 bytes). Channel: 0..1, value wire capacity: 0..255.
  * Value units/hardware limits and measured power reference are not defined yet.
- * Placeholder returns UNSUPPORTED with power=0; this is not a measurement.
+ * Current implementation is a placeholder and always returns UNSUPPORTED (status=8); power=0.
  */
 #define SCANNER_SET_PATH_COMMAND 0xc9u
 
@@ -168,16 +168,17 @@
 #define SCANNER_MEASURE_CURRENT_COMMAND 0x6du
 
 /* Standard Orkestr 0x02: request id:u32, opcode:u8, channel:u8, frequency_khz:u32 (10 B).
- * Response: id:u32, opcode:u8, channel:u8, power_cdbfs:i16 (8 B); NO status.
+ * Response: id:u32, opcode:u8, channel:u8, power_cdb:i16 (8 B); NO status.
  * Wire limits: channel 0..1, frequency 1000..7000000 kHz; actual hardware limits apply.
  * Lazily selects/configures RX. On hardware error logs and omits the response.
- * Power is mean IQ power in centi-dBFS, not calibrated dBm.
+ * Power is mean IQ ADC power in cdbFS minus total configured RX gain in cdb.
+ * The result is relative gain-corrected cdb, neither dBFS nor calibrated dBm.
  */
 #define SCANNER_MEASURE_FREQUENCY_COMMAND 0x02u
 
 /* Standard Orkestr range 0x03: request id:u32, opcode:u8, channel:u8,
  * start_khz:u32, stop_khz:u32 (14 B). Response id:u32, opcode:u8,
- * channel:u8, strongest_frequency_khz:u32, power_cdbfs:i16 (12 B); NO status.
+ * channel:u8, strongest_frequency_khz:u32, power_cdb:i16 (12 B); NO status.
  * Inclusive ascending range, same wire limits as 0x02. Internal step is
  * max(1000, ceil((stop-start)/127)) kHz; includes stop, at most 128 captures.
  * Returns strongest sampled window; ties choose the first/lower frequency.
@@ -205,7 +206,21 @@
  */
 #define SCANNER_SAVE_IQ_TO_FILE_COMMAND 0x71u
 
-/* Start/poll an asynchronous RF-band scan; algorithm 1 is CA-CFAR. */
+/* Start/poll an asynchronous RF-band scan; algorithm 1 is CA-CFAR.
+ * 0x72 START request: request_id:u32, opcode:u8, channel:u8, antenna_id:u8,
+ * algorithm_id:u8, start_khz:u32, stop_khz:u32, dwell_ms:u32, fft_size:u16,
+ * sensitivity_cdb:i16, pfa_ppm:u32, training_bins:u8, guard_bins:u8 = 30 bytes.
+ * 0x72 response: request_id:u32, opcode:u8, status:u8, job_id:u32,
+ * effective_antenna_id:u8 = 11 bytes.
+ * 0x73 GET_RESULT request: request_id:u32, opcode:u8, job_id:u32,
+ * candidate_offset:u32 = 13 bytes.
+ * 0x73 response header: request_id:u32, opcode:u8, status:u8, job_id:u32,
+ * state:u8, progress:u16, antenna_id:u8, algorithm_id:u8, total_candidates:u32,
+ * candidate_offset:u32, candidate_count:u16 = 25 bytes.
+ * Each candidate after the header: center_khz:u64, bandwidth_khz:u32,
+ * power_cdbfs:i16, snr_cdb:i16 = 16 bytes. All fields are little-endian.
+ */
+
 #define SCANNER_DETECT_START_COMMAND 0x72u
 #define SCANNER_DETECT_GET_RESULT_COMMAND 0x73u
 #define SCANNER_DETECT_ALGORITHM_CA_CFAR 1u
@@ -369,8 +384,8 @@ typedef struct
 
 typedef struct
 {
-    uint64_t center_hz;
-    uint32_t bandwidth_hz;
+    uint64_t center_hz;    /* Internal only; encoded on 0x73 wire as center_khz:u64. */
+    uint32_t bandwidth_hz; /* Internal only; encoded on 0x73 wire as bandwidth_khz:u32. */
     int16_t power_cdbfs;
     int16_t snr_cdb;
 } ScannerDetectCandidate;

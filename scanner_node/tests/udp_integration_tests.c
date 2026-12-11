@@ -91,7 +91,8 @@ int main(void)
                "Server did not receive VER response")
         || !check(packet.size == SCANNER_VER_RESPONSE_SIZE, "VER response size mismatch")
         || !check(packet.payload[0] == 0x34 && packet.payload[1] == 0x12, "VER id mismatch")
-        || !check(memcmp(packet.payload + 4, "1.0.0.0", 7) == 0, "VER version mismatch"))
+        || !check(packet.payload[4] == SCANNER_VER_COMMAND, "VER response opcode mismatch")
+        || !check(memcmp(packet.payload + 5, "1.0.0.0", 7) == 0, "VER version mismatch"))
     {
         goto cleanup;
     }

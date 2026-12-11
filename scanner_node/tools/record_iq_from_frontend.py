@@ -143,11 +143,13 @@ def main():
                 choices = frontend["bandwidth_options"]
                 bandwidth = min(choices, key=lambda value: abs(value - args.bandwidth_hz))
             bandwidth = min(max(bandwidth, frontend["bandwidth_min_hz"]), frontend["bandwidth_max_hz"])
+            bandwidth_khz = (bandwidth + 500) // 1000
             request_id = next_request_id(request_id)
             response = exchange(server, client_endpoint, source,
-                                build_set_u32_request(request_id, SET_BANDWIDTH_COMMAND, 0, bandwidth))
-            applied_bandwidth = struct.unpack_from("<I", response, 7)[0]
-            validate_setting_response(response, request_id, SET_BANDWIDTH_COMMAND, 0, applied_bandwidth)
+                                build_set_u32_request(request_id, SET_BANDWIDTH_COMMAND, 0, bandwidth_khz))
+            applied_bandwidth_khz = struct.unpack_from("<I", response, 7)[0]
+            validate_setting_response(response, request_id, SET_BANDWIDTH_COMMAND, 0, applied_bandwidth_khz)
+            applied_bandwidth = applied_bandwidth_khz * 1000
 
             frequency_khz = args.frequency_mhz * 1000
             request_id = next_request_id(request_id)

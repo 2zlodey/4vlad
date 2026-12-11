@@ -21,6 +21,30 @@ static uint32_t hz_to_khz_rounded(uint64_t frequency_hz)
     return value_khz > UINT32_MAX ? UINT32_MAX : (uint32_t)value_khz;
 }
 
+static int apply_frontend_gain_to_power(ScannerRadioInventory *inventory, uint8_t channel, int16_t adc_power_cdbfs,
+                                        int16_t *power_cdb)
+{
+    int16_t gain_cdb;
+    int32_t corrected;
+    if (power_cdb == NULL)
+        return 0;
+    if (scanner_radio_get_total_gain(inventory, channel, &gain_cdb) != 1)
+    {
+        LG('!', "Power correction failed: total RX gain unavailable channel=%u", (unsigned int)channel);
+        return 0;
+    }
+    /* ADC relative power minus the configured RX gain. The result is relative,
+     * gain-corrected decibels (centi-dB), neither dBFS nor calibrated dBm. */
+    corrected = (int32_t)adc_power_cdbfs - (int32_t)gain_cdb;
+    if (corrected < INT16_MIN || corrected > INT16_MAX)
+    {
+        LG('!', "Power correction overflow channel=%u value=%ld cdb", (unsigned int)channel, (long)corrected);
+        return 0;
+    }
+    *power_cdb = (int16_t)corrected;
+    return 1;
+}
+
 static int is_known_command(uint8_t command)
 {
     switch (command)
@@ -809,25 +833,29 @@ int scanner_radio_command_handle(ScannerRadioWorker *worker, ScannerRadioInvento
     {
         uint8_t status = SCANNER_RADIO_STATUS_OK;
         uint32_t actual_hz = 0;
+        uint64_t requested_hz = (uint64_t)set_u32_request.value * 1000u;
+        uint32_t actual_khz = 0;
         active_frontend = scanner_radio_active(inventory);
         if (active_frontend == NULL || active_frontend->device_handle == NULL)
             status = SCANNER_RADIO_STATUS_NO_ACTIVE_FRONTEND;
         else if (set_u32_request.channel >= active_frontend->rx_channels)
             status = SCANNER_RADIO_STATUS_INVALID_CHANNEL;
-        else if (set_u32_request.value < active_frontend->bandwidth_min_hz
-                 || set_u32_request.value > active_frontend->bandwidth_max_hz)
+        else if (requested_hz > UINT32_MAX || set_u32_request.value < (active_frontend->bandwidth_min_hz + 500u) / 1000u
+                 || set_u32_request.value > active_frontend->bandwidth_max_hz / 1000u)
             status = SCANNER_RADIO_STATUS_OUT_OF_RANGE;
         else if (!(active_frontend->capabilities & SCANNER_RADIO_CAP_BANDWIDTH))
             status = SCANNER_RADIO_STATUS_UNSUPPORTED;
-        else if (!scanner_radio_set_bandwidth(inventory, set_u32_request.channel, set_u32_request.value, &actual_hz))
+        else if (!scanner_radio_set_bandwidth(inventory, set_u32_request.channel, (uint32_t)requested_hz, &actual_hz))
             status = SCANNER_RADIO_STATUS_HARDWARE_ERROR;
+        if (status == SCANNER_RADIO_STATUS_OK)
+            actual_khz = hz_to_khz_rounded(actual_hz);
         response_size = scanner_encode_u32_setting_response(response, set_u32_request.request_id,
                                                             SCANNER_SET_BANDWIDTH_COMMAND, status,
-                                                            set_u32_request.channel, actual_hz);
+                                                            set_u32_request.channel, actual_khz);
         LG(status == SCANNER_RADIO_STATUS_OK ? '+' : '!',
-           "Set bandwidth id=%" PRIu32 " channel=%u requested=%u Hz status=%u applied=%u Hz",
+           "Set bandwidth id=%" PRIu32 " channel=%u requested=%u kHz status=%u applied=%u kHz",
            set_u32_request.request_id, (unsigned int)set_u32_request.channel, (unsigned int)set_u32_request.value,
-           (unsigned int)status, (unsigned int)actual_hz);
+           (unsigned int)status, (unsigned int)actual_khz);
         if (!store_worker_response(worker_result, response, response_size))
             return 0;
         return 1;
@@ -1126,6 +1154,7 @@ int scanner_radio_command_handle(ScannerRadioWorker *worker, ScannerRadioInvento
         uint8_t status = SCANNER_RADIO_STATUS_OK;
         uint64_t actual_hz = 0;
         int16_t noise_floor_cdbfs = 0;
+        int16_t power_cdb = 0;
         if (!prepare_standard_rx(inventory, measure_frequency_request.channel))
         {
             LG('!', "Standard RX preparation failed");
@@ -1145,13 +1174,16 @@ int scanner_radio_command_handle(ScannerRadioWorker *worker, ScannerRadioInvento
         else if (!analyze_captured_window(inventory, measure_frequency_request.channel, 1024, 512, app,
                                           &noise_floor_cdbfs, &analysis_result))
             status = SCANNER_RADIO_STATUS_CAPTURE_ERROR;
+        else if (!apply_frontend_gain_to_power(inventory, measure_frequency_request.channel, noise_floor_cdbfs,
+                                               &power_cdb))
+            status = SCANNER_RADIO_STATUS_CAPTURE_ERROR;
         response_size = scanner_encode_power_response(response, measure_frequency_request.request_id,
                                                       SCANNER_MEASURE_FREQUENCY_COMMAND, status,
-                                                      measure_frequency_request.channel, noise_floor_cdbfs);
+                                                      measure_frequency_request.channel, power_cdb);
         LG(status == SCANNER_RADIO_STATUS_OK ? '+' : '!',
-           "Measure frequency id=%" PRIu32 " channel=%u requested=%u kHz status=%u power=%d cdbfs",
+           "Measure frequency id=%" PRIu32 " channel=%u requested=%u kHz status=%u power=%d cdb",
            measure_frequency_request.request_id, (unsigned int)measure_frequency_request.channel,
-           (unsigned int)measure_frequency_request.frequency_khz, (unsigned int)status, (int)noise_floor_cdbfs);
+           (unsigned int)measure_frequency_request.frequency_khz, (unsigned int)status, (int)power_cdb);
         if (status != SCANNER_RADIO_STATUS_OK)
             return 1;
         if (!store_worker_response(worker_result, response, response_size))
@@ -1203,7 +1235,8 @@ int scanner_radio_command_handle(ScannerRadioWorker *worker, ScannerRadioInvento
                                    : sweep_request.stop_khz)
             {
                 uint64_t actual_hz = 0;
-                uint32_t rounded_khz;
+                int16_t adc_power_cdbfs;
+                int16_t power_cdb;
                 if (scanner_radio_worker_current_cancelled(worker))
                 {
                     LG('!', "Sweep id=%" PRIu32 " cancelled at %" PRIu64 " kHz", sweep_request.request_id, current_khz);
@@ -1220,8 +1253,14 @@ int scanner_radio_command_handle(ScannerRadioWorker *worker, ScannerRadioInvento
                     count = 0;
                     break;
                 }
-                rounded_khz = (uint32_t)(actual_hz / 1000u);
-                frequencies[count] = rounded_khz;
+                adc_power_cdbfs = noise_floors_cdbfs[count];
+                if (!apply_frontend_gain_to_power(inventory, sweep_request.channel, adc_power_cdbfs, &power_cdb))
+                {
+                    status = SCANNER_RADIO_STATUS_CAPTURE_ERROR;
+                    count = 0;
+                    break;
+                }
+                noise_floors_cdbfs[count] = power_cdb;
                 count++;
                 if (current_khz == sweep_request.stop_khz)
                     break;

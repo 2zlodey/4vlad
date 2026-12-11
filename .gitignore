@@ -87,3 +87,4 @@ scanner_????????_??????_*.html
 /scanner_node/build-windows-tests
 /scanner_node/build-fftw
 /scanner_node/build-remote
+/scanner_node/build-windows-ninja-tests

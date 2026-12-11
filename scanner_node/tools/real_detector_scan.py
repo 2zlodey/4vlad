@@ -217,10 +217,10 @@ def main():
             if count == 0:
                 raise RuntimeError("empty candidate page at offset {} of {}".format(offset, total_candidates))
             for index in range(count):
-                center_hz, bandwidth_hz, power_cdbfs, snr_cdb = struct.unpack_from(
+                center_khz, bandwidth_khz, power_cdbfs, snr_cdb = struct.unpack_from(
                     "<QIhh", response, 25 + index * 16
                 )
-                candidate_pages.append((center_hz, bandwidth_hz, power_cdbfs / 100.0, snr_cdb / 100.0))
+                candidate_pages.append((center_khz * 1000, bandwidth_khz * 1000, power_cdbfs / 100.0, snr_cdb / 100.0))
             offset += count
 
         print("\nCandidates (center MHz | width kHz | power dBFS | SNR dB)")

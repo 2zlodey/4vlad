@@ -12,7 +12,7 @@ import time
 HANDSHAKE_SIZE = 626
 SESSION_REPLY_SIZE = 52
 VER_REQUEST_SIZE = 5
-VER_RESPONSE_SIZE = 14
+VER_RESPONSE_SIZE = 15
 VER_COMMAND = 0x01
 RADIO_FRONTENDS_COMMAND = 0x04
 SET_ACTIVE_RADIO_COMMAND = 0x05
@@ -83,7 +83,7 @@ def build_ver_response(version, request_id=1):
         raise MockProtocolError("software version must be ASCII") from error
     if not version_bytes or len(version_bytes) > 10:
         raise MockProtocolError("software version must contain 1 to 10 ASCII bytes")
-    return struct.pack("<I", request_id) + version_bytes.ljust(10, b"\0")
+    return struct.pack("<IB", request_id, VER_COMMAND) + version_bytes.ljust(10, b"\0")
 
 
 def validate_ver_response(payload, expected_version, request_id=1):
@@ -95,11 +95,13 @@ def validate_ver_response(payload, expected_version, request_id=1):
         )
     if struct.unpack_from("<I", payload)[0] != request_id:
         raise MockProtocolError("VER response request id mismatch")
-    expected_version_bytes = build_ver_response(expected_version, request_id)[4:]
-    if payload[4:] != expected_version_bytes:
+    if payload[4] != VER_COMMAND:
+        raise MockProtocolError("VER response opcode mismatch")
+    expected_version_bytes = build_ver_response(expected_version, request_id)[5:]
+    if payload[5:] != expected_version_bytes:
         raise MockProtocolError(
             "VER version mismatch: got {!r}, expected {!r}".format(
-                payload[4:], expected_version_bytes
+                payload[5:], expected_version_bytes
             )
         )
 
@@ -246,9 +248,9 @@ def parse_detect_result_response(payload, expected_id, expected_job_id, expected
         raise MockProtocolError("detector result response request id, command, or job id mismatch")
     if (status != RADIO_STATUS_OK or state not in (1, 2) or progress > 1000
             or candidate_offset != expected_offset or count > DETECT_PAGE_SIZE
-            or len(payload) != 25 + count * 12):
+            or len(payload) != 25 + count * 16):
         raise MockProtocolError("detector result response status or state is invalid")
-    candidates = [struct.unpack_from("<Qhh", payload, 25 + index * 12) for index in range(count)]
+    candidates = [struct.unpack_from("<QIhh", payload, 25 + index * 16) for index in range(count)]
     return {"state": state, "progress": progress, "antenna_id": antenna_id,
             "algorithm_id": algorithm_id, "total_candidates": total_candidates,
             "candidate_offset": candidate_offset, "candidates": candidates}
@@ -432,12 +434,13 @@ def exercise_radio_commands(sock, endpoint, request_id, frontend, frequency_khz)
     bandwidth_hz = frontend["bandwidth_options"][0] if frontend["bandwidth_options"] else max(
         frontend["bandwidth_min_hz"], 1000000
     )
+    bandwidth_khz = (bandwidth_hz + 500) // 1000
     bandwidth_id = next_request_id(get_sample_rate_id)
     response = exchange_radio_request(
         sock, endpoint,
-        build_set_u32_request(bandwidth_id, SET_BANDWIDTH_COMMAND, 0, bandwidth_hz),
+        build_set_u32_request(bandwidth_id, SET_BANDWIDTH_COMMAND, 0, bandwidth_khz),
     )
-    validate_setting_response(response, bandwidth_id, SET_BANDWIDTH_COMMAND, 0, bandwidth_hz)
+    validate_setting_response(response, bandwidth_id, SET_BANDWIDTH_COMMAND, 0, bandwidth_khz)
 
     lna_gain_db, vga_gain_db = (16, 20) if frontend["sample_resolution_bits"] == 8 else (6, 10)
     lna_id = next_request_id(bandwidth_id)
@@ -544,9 +547,9 @@ def exercise_radio_commands(sock, endpoint, request_id, frontend, frequency_khz)
     if (detect_result["antenna_id"] != 10 or detect_result["algorithm_id"] != DETECT_ALGORITHM_CA_CFAR
             or not detector_candidates):
         raise MockProtocolError("detector returned no candidates or the wrong antenna/algorithm")
-    for center_hz, power_cdbfs, snr_cdb in detector_candidates:
-        if not (frequency_khz * 1000 <= center_hz <= (frequency_khz + 20000) * 1000
-                and -32768 <= power_cdbfs <= 32767 and snr_cdb >= 0):
+    for center_khz, bandwidth_khz, power_cdbfs, snr_cdb in detector_candidates:
+        if not (frequency_khz <= center_khz <= frequency_khz + 20000
+                and bandwidth_khz > 0 and -32768 <= power_cdbfs <= 32767 and snr_cdb >= 0):
             raise MockProtocolError("candidate frequency, dBFS power, or SNR is out of contract")
     restore_id = next_request_id(request_cursor)
     response = exchange_radio_request(

@@ -161,9 +161,10 @@ int main(int argc, char **argv)
                        "VER request with null RequestId output was accepted");
     ok &= require_true(scanner_encode_ver_response(response, UINT32_C(0x12345678), "1.0.0.0") == sizeof(response),
                        "VER response encoding failed");
-    ok &= require_true(response[0] == 0x78 && response[3] == 0x12 && memcmp(response + 4, "1.0.0.0", 7) == 0,
+    ok &= require_true(response[0] == 0x78 && response[3] == 0x12 && response[4] == SCANNER_VER_COMMAND
+                           && memcmp(response + 5, "1.0.0.0", 7) == 0,
                        "VER opcode/version bytes are incorrect");
-    for (index = 11; index < sizeof(response); ++index)
+    for (index = 12; index < sizeof(response); ++index)
     {
         ok &= require_true(response[index] == 0, "VER version is not zero-padded");
     }
@@ -202,19 +203,19 @@ int main(int argc, char **argv)
     detect_candidate.bandwidth_hz = 12500;
     detect_candidate.power_cdbfs = -4230;
     detect_candidate.snr_cdb = 1250;
-    ok &= require_true(scanner_encode_detect_result_response(detect_result_response, sizeof(detect_result_response),
-                                                             UINT32_C(0x12345678), SCANNER_RADIO_STATUS_OK, 1,
-                                                             SCANNER_DETECT_STATE_COMPLETE, 1000, 10,
-                                                             SCANNER_DETECT_ALGORITHM_CA_CFAR, 1, 0, &detect_candidate,
-                                                             1)
-                               == sizeof(detect_result_response)
+    size_t detect_response_size = scanner_encode_detect_result_response(detect_result_response,
+                                                                        sizeof(detect_result_response),
+                                                                        UINT32_C(0x12345678), SCANNER_RADIO_STATUS_OK,
+                                                                        1, SCANNER_DETECT_STATE_COMPLETE, 1000, 10,
+                                                                        SCANNER_DETECT_ALGORITHM_CA_CFAR, 1, 0,
+                                                                        &detect_candidate, 1);
+    ok &= require_true(detect_response_size == sizeof(detect_result_response)
                            && detect_result_response[4] == SCANNER_DETECT_GET_RESULT_COMMAND
                            && detect_result_response[10] == SCANNER_DETECT_STATE_COMPLETE
                            && detect_result_response[13] == 10 && detect_result_response[23] == 1
-                           && detect_result_response[25] == 0x20 && detect_result_response[33] == 0xd4
-                           && detect_result_response[34] == 0x30 && detect_result_response[37] == 0x7a
-                           && detect_result_response[38] == 0xef && detect_result_response[39] == 0xe2
-                           && detect_result_response[40] == 0x04,
+                           && memcmp(detect_result_response + 25,
+                                     "\x34\x98\x01\x00\x00\x00\x00\x00\x0d\x00\x00\x00\x7a\xef\xe2\x04", 16)
+                                  == 0,
                        "Detector result response encoding failed");
     ok &= require_true(scanner_encode_unsupported_response(unsupported_response, command_request_id, command_opcode)
                                == sizeof(unsupported_response)

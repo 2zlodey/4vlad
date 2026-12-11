@@ -72,12 +72,14 @@ class DemoServerMockTests(unittest.TestCase):
         response = build_ver_response("1.0.0.0", 0x12345678)
 
         self.assertEqual(request, b"\x78\x56\x34\x12\x01")
-        self.assertEqual(response, b"\x78\x56\x34\x12" + b"1.0.0.0\0\0\0")
+        self.assertEqual(response, b"\x78\x56\x34\x12\x01" + b"1.0.0.0\0\0\0")
         validate_ver_response(response, "1.0.0.0", 0x12345678)
 
     def test_rejects_wrong_ver_opcode_or_version(self):
         response = build_ver_response("1.0.0.0")
-        response = b"\x02" + response[1:]
+        bad = bytearray(response)
+        bad[4] = 0x02
+        response = bytes(bad)
         with self.assertRaises(MockProtocolError):
             validate_ver_response(response, "1.0.0.0")
         with self.assertRaises(MockProtocolError):

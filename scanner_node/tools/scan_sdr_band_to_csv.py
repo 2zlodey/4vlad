@@ -156,8 +156,9 @@ def scan_one_frontend(sock, client_endpoint, pi_address, frontend_id, frontend_n
     sample_rate_hz = validate_setting(response, request_id, SET_SAMPLE_RATE_COMMAND, 0, 2000) * 1000
     request_id = next_request_id(request_id)
     response = transact(sock, client_endpoint, pi_address,
-                        build_setting_request(request_id, SET_BANDWIDTH_COMMAND, 0, 1750000), timeout)
-    bandwidth_hz = validate_setting(response, request_id, SET_BANDWIDTH_COMMAND, 0, 1750000)
+                        build_setting_request(request_id, SET_BANDWIDTH_COMMAND, 0, 1750), timeout)
+    bandwidth_khz = validate_setting(response, request_id, SET_BANDWIDTH_COMMAND, 0, 1750)
+    bandwidth_hz = bandwidth_khz * 1000
 
     total_points = (stop_khz - start_khz) // step_khz + 1
     requested_frequencies = [start_khz + index * step_khz for index in range(total_points)]

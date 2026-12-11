@@ -391,8 +391,9 @@ size_t scanner_encode_ver_response(uint8_t output[SCANNER_VER_RESPONSE_SIZE], ui
     }
 
     write_le(output, request_id, 4);
-    memset(output + 4, 0, 10);
-    memcpy(output + 4, version, length);
+    output[4] = SCANNER_VER_COMMAND;
+    memset(output + 5, 0, 10);
+    memcpy(output + 5, version, length);
     return SCANNER_VER_RESPONSE_SIZE;
 }
 
@@ -653,8 +654,10 @@ size_t scanner_encode_detect_result_response(uint8_t *output, size_t output_capa
     for (index = 0; index < candidate_count; ++index)
     {
         uint8_t *entry = output + SCANNER_DETECT_RESULT_HEADER_SIZE + index * SCANNER_DETECT_CANDIDATE_WIRE_SIZE;
-        write_le(entry, candidates[index].center_hz, 8);
-        write_le(entry + 8, candidates[index].bandwidth_hz, 4);
+        uint64_t center_khz = (candidates[index].center_hz + 500u) / 1000u;
+        uint32_t bandwidth_khz = (candidates[index].bandwidth_hz + 500u) / 1000u;
+        write_le(entry, center_khz, 8);
+        write_le(entry + 8, bandwidth_khz, 4);
         write_le(entry + 12, (uint16_t)candidates[index].power_cdbfs, 2);
         write_le(entry + 14, (uint16_t)candidates[index].snr_cdb, 2);
     }
