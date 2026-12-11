@@ -45,6 +45,91 @@ VER echoes RequestId and has no opcode or status in its response. Standard measu
 
 `0x64`, `0x65`, `0x6A`, `0x6C`, measurement, and sweep frequencies/rates use kHz. `0x68` uses Hz. Backend settings and advertised capability ranges remain in Hz. Frequency/sample-rate readbacks are rounded to the nearest kHz.
 
+## Frequency-Range Measurements
+
+After the UDP session is established, the server sends radio-command datagrams to the node's reply endpoint. Each command request is `[request_id:u32 LE][opcode:u8][arguments]`; match replies by request ID and opcode. The RX `channel` is zero-based and is not the frontend ID.
+
+### Prepare the RX frontend
+
+1. Send `GET_RADIO_FRONTENDS (0x04)`. Its response is `[request_id:u32][0x04][status:u8][count:u8][active_id:u8][descriptors...]`. Each descriptor is 128 bytes; relevant fields, with offsets relative to the descriptor, are:
+
+   | Offset | Field | Type |
+   | ---: | --- | --- |
+   | 0 | `frontend_id` | `u8` |
+   | 1 | `rx_channels` | `u8` |
+   | 4 | `capabilities` (RX is bit `0x01`) | `u32` |
+   | 8, 16 | `frequency_min_hz`, `frequency_max_hz` | `u64`, `u64` |
+   | 28, 32 | `sample_rate_min_hz`, `sample_rate_max_hz` | `u32`, `u32` |
+   | 40, 44 | `bandwidth_min_hz`, `bandwidth_max_hz` | `u32`, `u32` |
+
+   Capability limits and bandwidth options are in Hz. Select a descriptor that advertises RX and has the requested channel and frequency range.
+2. Send `SET_ACTIVE_RADIO (0x05)` with its `frontend_id`; check `status=0` and that the returned `active_id` matches. Choose a valid zero-based RX channel.
+3. Optionally set sample rate with `SET_SAMPLE_RATE (0x65)` (`sample_rate_khz`) and filter bandwidth with `SET_BANDWIDTH (0x68)` (`bandwidth_hz`). Use values supported by the selected frontend, including its discrete bandwidth options. If omitted, standard measurement commands lazily select an RX frontend and configure defaults near 2 MS/s and 1.75 MHz, constrained by the backend. A range sweep retunes internally, so `SET_FREQUENCY (0x64)` is not needed before `0x03`.
+
+### Coarse range sweep: `0x03`
+
+Send `[request_id:u32][0x03][channel:u8][start_khz:u32][stop_khz:u32]` (14 bytes total). The range is inclusive and ascending. The node chooses an internal step of `max(1000, ceil((stop_khz-start_khz)/127))` kHz, includes both endpoints, and captures at most 128 points.
+
+The successful response is exactly 12 bytes: `[request_id:u32][0x03][channel:u8][strongest_frequency_khz:u32][power_cdbfs:i16]`. It contains **only the strongest sampled point**, not every point or a full spectrum. `power_cdbfs / 100` is normalized mean IQ power in dBFS; it is not calibrated dBm. This standard response has no status byte. On an invalid range or hardware/capture failure, the node logs the error and sends no measurement response, so the server must use a timeout.
+
+Example of a received 12-byte response (illustrative values, not a hardware scan):
+
+```text
+03 00 00 00  03  00  40 42 0F 00  76 EF
+| request_id |op| ch | frequency  | power |
+```
+
+Little-endian decoding gives `request_id=3`, `opcode=0x03`, `channel=0`, `strongest_frequency_khz=1000000` (1 GHz), and signed `power_cdbfs=-4234` (-42.34 dBFS). In Python, `struct.unpack("<IBBIh", bytes.fromhex("03 00 00 00 03 00 40 42 0F 00 76 EF"))` returns `(3, 3, 0, 1000000, -4234)`.
+
+Example (Python, run after session setup; `node` is the node's IP and reply port):
+
+```python
+import socket
+import struct
+
+node = ("192.0.2.10", 3333)
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.settimeout(5)
+
+def command(request_id, opcode, args=b""):
+    sock.sendto(struct.pack("<IB", request_id, opcode) + args, node)
+    while True:
+        reply, _ = sock.recvfrom(65535)
+        if len(reply) >= 5 and struct.unpack_from("<IB", reply) == (request_id, opcode):
+            return reply
+
+# Select an RX frontend that covers the requested range.
+start_khz, stop_khz = 80000, 3000000
+frontends = command(1, 0x04)
+if frontends[5] != 0:
+    raise RuntimeError("GET_RADIO_FRONTENDS failed")
+frontend_count = frontends[6]
+descriptors = [frontends[8 + i * 128:8 + (i + 1) * 128]
+              for i in range(frontend_count)]
+rx = next((d for d in descriptors
+           if d[1] > 0
+           and struct.unpack_from("<I", d, 4)[0] & 0x01
+           and struct.unpack_from("<Q", d, 8)[0] <= start_khz * 1000
+           and struct.unpack_from("<Q", d, 16)[0] >= stop_khz * 1000), None)
+if rx is None:
+    raise RuntimeError("No RX frontend covers the requested frequency range")
+
+selected = command(2, 0x05, bytes([rx[0]]))
+if selected[5] != 0 or selected[6] != rx[0]:
+    raise RuntimeError("SET_ACTIVE_RADIO failed")
+
+channel = 0
+reply = command(3, 0x03, struct.pack("<BII", channel, start_khz, stop_khz))
+if len(reply) != 12:
+    raise RuntimeError("Invalid range-measurement response")
+print("raw response:", reply.hex(" "))
+_, _, returned_channel, best_khz, power_cdbfs = struct.unpack("<IBBIh", reply)
+print(f"channel={returned_channel}, strongest={best_khz / 1000:g} MHz, "
+      f"power={power_cdbfs / 100:.2f} dBFS")
+```
+
+If one value per chosen frequency is needed, send `MEASURE_FREQUENCY (0x02)` for each frequency; each successful reply is `[request_id:u32][0x02][channel:u8][power_cdbfs:i16]` (8 bytes). For a list of detected signal candidates across a band, use the asynchronous `DETECT_START (0x72)` / `DETECT_GET_RESULT (0x73)` flow instead: it returns paged `{center_hz:u64, bandwidth_hz:u32, power_cdbfs:i16, snr_cdb:i16}` records, not per-bin spectrum data. See [DETECTION.md](DETECTION.md) for request fields, polling, pagination, and a complete detector-server procedure.
+
 ## Status Codes
 
 | Code | Meaning |
