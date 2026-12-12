@@ -206,6 +206,7 @@ The project keeps the existing native behavior and FFTW's forward-transform conv
 | Python protocol tests | `python -m unittest discover -s tests -p test_demo_server_mock.py -v` |
 | Logging E2E | `python tools/logging_e2e_test.py --client build/scanner_node.exe --device-json ../device.json` |
 | Radio E2E | `python tools/radio_e2e_test.py --client build/scanner_node.exe --device-json ../device.json` |
+| Remote real-SDR build | `sh devtools/build_remote_hardware.sh [--build-only]` |
 | Run | `build/scanner_node.exe --server 127.0.0.1 --server-port 2653 --local-port 3333 --device-json ../device.json` |
 
 For a local mock, start `python tools/demo_server_mock.py --bind-address 127.0.0.1 --port 2653 --clients 1` in another terminal. Add `--radio-commands` for command E2E tests. The mock is a test fixture; it is not the production C# DemoServer.

@@ -31,10 +31,12 @@ $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $familyRoot = Split-Path -Parent $projectRoot
 $manifest = @(
     'cJSON/cJSON.c', 'cJSON/cJSON.h', 'device.json',
+    'scanner_node/CMakeLists.txt',
     'scanner_node/include', 'scanner_node/src',
     'scanner_node/perf_lib/perf_probe.c', 'scanner_node/perf_lib/perf_probe.h',
     'scanner_node/perf_lib/perf_probe_hal.h', 'scanner_node/perf_lib/perf_probe_hal_host.c',
-    'scanner_node/devtools/build_remote_stub.sh', 'scanner_node/devtools/setup_conductor.sh',
+    'scanner_node/devtools/build_remote_stub.sh', 'scanner_node/devtools/build_remote_hardware.sh',
+    'scanner_node/devtools/setup_conductor.sh',
     'scanner_node/tests/log_tests.c', 'scanner_node/tests/radio_reinitialize_tests.c',
     'scanner_node/tests/commutator_tests.c',
     'scanner_node/tools/demo_server_mock.py', 'scanner_node/tools/radio_e2e_test.py',

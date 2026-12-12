@@ -131,8 +131,10 @@ def main():
 
         server.sendto(build_ver_request(request_id), endpoint)
         ver_response = receive(server, args.pi_address, 8.0, "VER response")
-        if len(ver_response) != 14 or struct.unpack_from("<I", ver_response)[0] != request_id:
+        if len(ver_response) != 15 or struct.unpack_from("<I", ver_response)[0] != request_id:
             raise RuntimeError("invalid VER response")
+        if ver_response[4] != 0x01:
+            raise RuntimeError("invalid VER response opcode")
         print("Session established with {} device_id={}".format(args.pi_address, struct.unpack_from("<i", handshake, 22)[0]))
         session_ready = True
 

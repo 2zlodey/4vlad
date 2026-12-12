@@ -13,6 +13,7 @@ Repeated session actions were: build + CTest + Python tests + four logging-mode 
 | Install conductor tools and deploy | `deploy_conductor.ps1` | Scoped archive, hostname guard, isolated directory, dependency setup, Stub build, focused C tests and four-mode E2E. |
 | Set up an existing conductor checkout | `sh devtools/setup_conductor.sh` | Installs Debian build/SDR dependencies if missing, then builds and tests the Stub scanner. |
 | Rebuild an existing remote source tree | `sh devtools/build_remote_stub.sh` | Publishes the binary only after successful build/tests. |
+| Rebuild with real BladeRF/HackRF backends | `sh devtools/build_remote_hardware.sh [--build-only]` | CMake/Ninja build with Stub disabled; verifies BladeRF/HackRF/FFTW3 and runs CTest unless build-only. |
 | Local Pi hardware build/sweep | `build_pi_sweep.ps1` | SDK/CMake build; stages radio/logging E2E tools and uses SSH keepalive. |
 
 No common-helper framework or SDK/CMake changes were needed: hardware and Stub deployments have different environments. Keep them separate rather than silently falling back to synthetic RF data on a hardware target. No helper commits source, installs a service, stores a password or launches production scanning.
