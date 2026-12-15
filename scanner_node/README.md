@@ -152,7 +152,9 @@ If one value per chosen frequency is needed, send `MEASURE_FREQUENCY (0x02)` for
 | `10` | Detector job already running |
 | `11` | Detector candidate capacity reached; returned pages are partial |
 
-`SET_ACTIVE_RADIO` also uses `2` when the frontend ID is absent. `active_id=0xff` means no frontend selected.
+`SET_ACTIVE_RADIO` returns `2` when the frontend ID is absent; `frontend_id=0xff` closes the active frontend and succeeds with `active_id=0xff`, which means no frontend selected.
+
+Unknown opcodes receive a 6-byte `[request_id:u32][opcode:u8][status=8]` reply. Known commands with a wrong length or out-of-wire-range arguments (for example `0x02/0x03` channel above `1`, or `0x72` parameters rejected by the validation in [DETECTION.md](DETECTION.md#параметры-запроса-и-ошибки)) are logged and ignored without any reply.
 
 ## Radio Behavior
 
@@ -160,7 +162,7 @@ If one value per chosen frequency is needed, send `MEASURE_FREQUENCY (0x02)` for
 | --- | --- |
 | RX channel | Zero-based; supported channels are `0` and `1`. |
 | Reinitialize (`0x69`) | Closes/reopens the active backend and clears cached settings. Returns `4` with no active radio, `7` on reopen failure. |
-| Antenna/gain path (`0xC8/0xC9`) | `0xC8` validates the logical antenna ID and acknowledges it; physical switching is deferred. `0xC9` always returns status `8 (UNSUPPORTED)` because no external commutator gain/attenuator transport is implemented; `power_cdb` is 0. |
+| Antenna/gain path (`0xC8/0xC9`) | Board channel above `1` returns `5`. `0xC8` returns `2` for an antenna ID missing from the device table; otherwise it acknowledges the logical selection (`applied_antenna` is the fixed antenna for a `fixed` route) and physical switching is deferred. `0xC9` returns `8 (UNSUPPORTED)` because no external commutator gain/attenuator transport is implemented; `power_cdb` is 0. |
 | Gain | Total gain is signed centi-dB. Gain-stage values are signed dB; BladeRF reports total RX gain in LNA and `0` in VGA. |
 | DSP | Welch PSD, Hann window, 50% overlap; FFT sizes 64-4096. Measurement uses 1024 samples; sweep uses 4096. |
 | Detector | `0x72/0x73`, internal overlapped RF windows, algorithm 1 CA-CFAR, all candidates retrieved using offsets. See `DETECTION.md` for the step-by-step server procedure, wire layouts and parameters. |
@@ -216,11 +218,13 @@ For a local mock, start `python tools/demo_server_mock.py --bind-address 127.0.0
 | Option | Purpose |
 | --- | --- |
 | `--server`, `--server-port` | Server IPv4 address and UDP port |
-| `--bind-address`, `--local-port` | Local UDP bind endpoint |
+| `--bind-address`, `--local-port` | Local UDP bind endpoint (defaults `0.0.0.0`, `3333`) |
+| `--reply-port` | Port advertised in the handshake (default: `--local-port`) |
 | `--device-json`, `--save-device-json` | Load/save device configuration |
 | `--iq-file` | Write captured I/Q to an append-only `SCIQREC1` file |
 | `--software-version` | Set the 10-byte VER response version |
-| `--attempts`, `--handshake-timeout`, `--ver-timeout` | Configure retry and timeout behavior |
+| `--attempts`, `--handshake-timeout`, `--ver-timeout` | Handshake attempts (default 5) and timeout in ms (default 2000); `--ver-timeout` is legacy and unused |
+| `--ignore-session-reply-size` | Accept a session reply shorter than 52 bytes (diagnostics only) |
 | `--debug` | Select logging mode `0`-`3` |
 
 ## Emulator compatibility (2026-11-07)

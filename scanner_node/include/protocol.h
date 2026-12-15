@@ -21,15 +21,16 @@
  * Req/Resp below list fields AFTER those headers. VER has its own response format.
  * All multi-byte integers are little-endian; uN/iN mean unsigned/signed N-bit integers.
  * request_id and opcode are echoed in responses. status uses SCANNER_RADIO_STATUS_*.
- * request_id: 0..4294967295; radio status: 0..9 (see constants below).
+ * request_id: 0..4294967295; radio status: 0..11 (see constants below).
  * channel is a zero-based RX channel of the active frontend, not a frontend ID.
  * Valid channel: 0..rx_channels-1; HackRF/Stub: 0, tested bladeRF2: 0..1.
  * All ranges below include both endpoints. Runtime frontend descriptors take precedence
  * over model-specific examples; *_step_hz=0 means no fixed step is advertised.
  * Response values are valid on status OK; malformed requests are ignored.
+ * Unknown opcodes get a 6-byte reply with status UNSUPPORTED.
  */
 
-/* Query node version during session setup; VER is not wrapped in status.
+/* Query node version; VER is handled in the command loop, in any order, and is not wrapped in status.
  * Req: request_id:u32, opcode:0x01 (5 bytes). Resp: request_id:u32 + opcode:u8(0x01) + 10 ASCII version bytes (15 bytes
  * total). Short versions are zero-padded; --software-version must be 1..10 ASCII bytes.
  */
@@ -58,8 +59,7 @@
 /* Tune RX to a frequency in whole kHz.
  * Req: channel:u8, frequency_khz:u32. Resp: channel:u8, applied_frequency_khz:u32.
  * The frequency must be within the active frontend's advertised range.
- * frequency_khz: 70000..6000000 (70 MHz..6 GHz), in whole 1 kHz units;
- * also require frequency_min_hz <= frequency_khz*1000 <= frequency_max_hz.
+ * Only frequency_min_hz <= frequency_khz*1000 <= frequency_max_hz is checked (else OUT_OF_RANGE).
  * applied_frequency_khz is rounded to the nearest whole kHz.
  */
 #define SCANNER_SET_FREQUENCY_COMMAND 0x64u
@@ -118,7 +118,9 @@
 
 /* External board antenna selection. Req: channel:u8, antenna:u8 (7 bytes).
  * Resp: channel:u8, applied_antenna:u8 (8 bytes). Channel: 0..1, antenna wire capacity: 0..255.
- * Hardware antenna limits are not defined yet. Placeholder returns UNSUPPORTED, applied=0.
+ * Channel > 1: INVALID_CHANNEL; antenna ID absent from the device table: NOT_FOUND (applied=0).
+ * Otherwise OK: the logical selection is acknowledged; physical switching is deferred.
+ * For a "fixed" antennaRouting the applied antenna is the route's fixed antenna ID.
  */
 #define SCANNER_SELECT_ANTENNA_COMMAND 0xc8u
 
@@ -219,12 +221,63 @@
  * candidate_offset:u32, candidate_count:u16 = 25 bytes.
  * Each candidate after the header: center_khz:u64, bandwidth_khz:u32,
  * power_cdbfs:i16, snr_cdb:i16 = 16 bytes. All fields are little-endian.
+ * START parameters outside these limits are ignored without a reply: channel 0..1,
+ * start_khz >= 1000, stop_khz <= 7000000, start <= stop, dwell_ms 1..60000, fft_size
+ * power of two 64..4096, sensitivity_cdb 0..6000, pfa_ppm 1..100000, training 1..64,
+ * guard 0..32, 2*(training+guard)+1 <= fft_size. GET_RESULT with job_id 0 is ignored.
+ * START status: BUSY while a job runs, UNSUPPORTED for algorithm != 1, NOT_FOUND for an
+ * unknown antenna, OUT_OF_RANGE outside frontend limits or above 8192 windows.
+ * GET_RESULT status: NOT_FOUND for an unknown job_id, INVALID if candidate_offset > total,
+ * or the failure reason (CAPTURE_ERROR, HARDWARE_ERROR, RESULT_LIMIT) when state is FAILED.
+ */
+
+/* 0x72 START fields. The node splits [start_khz, stop_khz] into overlapping RF windows
+ * (usable width ~0.9*min(sample rate, bandwidth), hop 80% of it), captures each, averages
+ * a Welch PSD and runs CA-CFAR: a bin is "active" when its power exceeds
+ *   alpha * mean(training cells), alpha = N*(Pfa^(-1/N) - 1), N = 2*training_bins.
+ * The threshold is relative to the LOCAL noise, so no absolute level is configured.
+ * Neighbouring active bins (>= 2) form a candidate; candidates below sensitivity_cdb SNR
+ * are dropped. Result: candidates in roughly ascending frequency, with integral power in
+ * dBFS (not dBm), SNR over local noise, centre and width in kHz.
+ *
+ * channel, antenna_id: 0-based RX channel and logical antenna (rfin[].in); a "fixed"
+ *   antennaRouting overrides antenna_id and the effective one is returned in the reply.
+ * algorithm_id: 1 = CA-CFAR (the only one).
+ * start_khz, stop_khz: inclusive scan band; a band wider than one window costs more
+ *   windows and therefore more time (above 8192 windows: OUT_OF_RANGE).
+ * dwell_ms (1..60000): TOTAL integration budget for the whole band, split across windows
+ *   (each window gets at least one 16384-pair block, so very short values are rounded up).
+ *   Longer dwell = more Welch averaging = smoother PSD, fewer false peaks, weaker signals
+ *   found, bursty signals caught; but scan time grows roughly linearly. Start with 50..200 ms
+ *   for a wide band and raise it for narrow bands or weak/intermittent signals.
+ * fft_size (64..4096, power of two): bin width = sample_rate / fft_size. Larger = finer
+ *   frequency resolution and narrowband signals stand out more, but fewer averages per block
+ *   and a wider blind edge. Pick it so the expected signal spans >= 4..8 bins
+ *   (e.g. 2048 at 61.44 Msps gives 30 kHz bins). Minimum candidate width is 2 bins.
+ * sensitivity_cdb (0..6000, centi-dB): minimum candidate SNR AFTER CFAR, 600 = 6 dB.
+ *   0 = no extra filter. Raise it to drop marginal detections and shorten the candidate
+ *   list; lower it to see weak signals at the cost of noise-like candidates. Too many
+ *   candidates (16384) ends the job with RESULT_LIMIT. Typical: 300..1000.
+ * pfa_ppm (1..100000, parts per million): CFAR false-alarm probability per bin, 1000 = 1e-3.
+ *   Smaller = higher threshold = fewer false alarms but weak signals are lost. With
+ *   training_bins=16 the threshold above local noise is about 3.8 dB at 100000 ppm, 8.9 dB
+ *   at 1000 ppm and 12.4 dB at 1 ppm. Welch averaging makes the real rate lower than the
+ *   nominal one, so treat it as a sensitivity knob, not a calibrated probability.
+ *   If you get false candidates, first raise sensitivity_cdb or dwell_ms, then lower pfa_ppm.
+ * training_bins (1..64, per side): reference cells used to estimate local noise. More
+ *   cells = steadier estimate and lower alpha (better sensitivity), but a flat region wider
+ *   than 2*(training+guard) bins is needed; wide signals raise the estimate and mask
+ *   themselves. Typical: 8..32.
+ * guard_bins (0..32, per side): cells skipped next to the tested bin so the signal's own
+ *   skirts do not enter the noise estimate. Use >= half the expected signal width in bins
+ *   (at least 2..4 because of the Hann window). Typical: 2..8.
+ * The first/last training+guard bins of every window cannot be tested; window overlap covers
+ * them, but they grow with these two fields.
  */
 
 #define SCANNER_DETECT_START_COMMAND 0x72u
 #define SCANNER_DETECT_GET_RESULT_COMMAND 0x73u
 #define SCANNER_DETECT_ALGORITHM_CA_CFAR 1u
-#define SCANNER_DETECT_MAX_WINDOWS 4096u
 #define SCANNER_DETECT_MAX_CANDIDATES 16384u
 #define SCANNER_DETECT_RESULT_PAGE_SIZE 64u
 #define SCANNER_DETECT_START_REQUEST_SIZE 30u
@@ -232,8 +285,6 @@
 #define SCANNER_DETECT_RESULT_REQUEST_SIZE 13u
 #define SCANNER_DETECT_RESULT_HEADER_SIZE 25u
 #define SCANNER_DETECT_CANDIDATE_WIRE_SIZE 16u
-#define SCANNER_DETECT_RESULT_RESPONSE_MAX_SIZE                                                                        \
-    (SCANNER_DETECT_RESULT_HEADER_SIZE + SCANNER_DETECT_RESULT_PAGE_SIZE * SCANNER_DETECT_CANDIDATE_WIRE_SIZE)
 
 typedef enum
 {
@@ -246,7 +297,6 @@ typedef enum
 #define SCANNER_MAX_SWEEP_POINTS 128u
 #define SCANNER_MAX_RAW_IQ_PAIRS SCANNER_RADIO_MAX_IQ_PAIRS
 #define SCANNER_RAW_IQ_RESPONSE_HEADER_SIZE 10u
-#define SCANNER_SWEEP_RESPONSE_HEADER_SIZE 12u
 #define SCANNER_RADIO_COMMAND_RESPONSE_MAX_SIZE (SCANNER_RAW_IQ_RESPONSE_HEADER_SIZE + SCANNER_MAX_RAW_IQ_PAIRS * 4u)
 
 #define SCANNER_RADIO_STATUS_OK 0u
