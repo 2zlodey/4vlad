@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "distributed-peleng-scanner-control"
+version = "0.1.0"
+description = "Desktop UDP controller for scanner_node"
+requires-python = ">=3.11"
+dependencies = ["PySide6>=6.7,<7", "pyqtgraph==0.14.0", "numpy>=1.25,<3"]
+
+[project.scripts]
+scanner-control = "scanner_control.__main__:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
